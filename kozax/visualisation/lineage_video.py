@@ -5,12 +5,14 @@ matplotlib and sympy (pip install matplotlib sympy), plus ffmpeg for .mp4
 (a .gif works with Pillow alone).
 
     from kozax.visualisation.lineage_video import lineage_video
-    lineage_video(gp, record)                         # the final best, -> lineage.mp4
-    lineage_video(gp, record, which=3, save="s3.gif", tree_names=["dx/dt", "dy/dt"])
+    gp.fit(key, data, record_lineage=True)            # fills gp.lineage_record
+    lineage_video(gp)                                 # the final best, -> lineage.mp4
+    lineage_video(gp, which=3, save="s3.gif", tree_names=["dx/dt", "dy/dt"])
+    save_record(gp.lineage_record, "run.npz")         # keep it; lineage_video(gp, "run.npz") later
 
 The lineage record
 ------------------
-A dict (or an .npz with these keys) of arrays over generations G, islands P and
+Written by `GeneticProgramming.fit(..., record_lineage=True)` to `gp.lineage_record`. A dict (or an .npz with these keys) of arrays over generations G, islands P and
 candidates N; T trees per candidate:
 
     populations  (G, P, N, T, max_nodes, 2 + max_arity)  every generation's population,
@@ -332,7 +334,7 @@ def _off(p, x0):
 
 
 # ------------------------------------------------------------------ public
-def lineage_video(gp, record, which: Union[str, int] = "best", candidate=None,
+def lineage_video(gp, record=None, which: Union[str, int] = "best", candidate=None,
                   tree_names: Optional[Sequence[str]] = None, simplify: bool = True,
                   equations: bool = True, sig: int = 3, title: Optional[str] = None,
                   save: str = "lineage.mp4", fps: int = 30, dpi: int = 150,
@@ -341,7 +343,8 @@ def lineage_video(gp, record, which: Union[str, int] = "best", candidate=None,
     """Render how one solution was built: its main-parent chain, one edit at a time.
 
     gp, which, candidate, tree_names, simplify, equations, sig: as in `plot_solution`.
-    record:  the lineage record (dict or path to .npz; see the module docstring).
+    record:  the lineage record (dict or path to .npz; see the module docstring); default
+             `gp.lineage_record`, written by `gp.fit(..., record_lineage=True)`.
     title:   label at the start of the header line (default "solution k", "(best)" if so). The
              header goes on with generation, fitness and complexity of the step on screen.
     save:    .mp4 (needs ffmpeg) or .gif. Returns the path.
@@ -356,6 +359,10 @@ def lineage_video(gp, record, which: Union[str, int] = "best", candidate=None,
     import matplotlib.pyplot as plt
     from matplotlib.animation import FFMpegWriter, PillowWriter
 
+    if record is None:
+        record = getattr(gp, "lineage_record", None)
+        if record is None:
+            raise ValueError("no lineage record: run gp.fit(..., record_lineage=True) or pass record=")
     if isinstance(record, str):
         record = load_record(record)
     _check(record)

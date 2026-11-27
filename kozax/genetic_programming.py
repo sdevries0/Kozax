@@ -26,8 +26,11 @@ import numpy as np
 
 from kozax.genetic_operators.crossover import crossover_trees
 from kozax.genetic_operators.initialization import sample_population, sample_tree
-from kozax.genetic_operators.mutation import initialize_mutation_functions
-from kozax.genetic_operators.reproduction import evolve_populations, evolve_population
+from kozax.genetic_operators.mutation import initialize_mutation_functions, mutation_choices
+from kozax.genetic_operators.reproduction import evolve_populations, evolve_population, reproduction_record
+
+# Keys of GeneticProgramming.lineage_record, the format kozax.visualisation.lineage_video reads
+LINEAGE_RECORD_KEYS = ["populations", "fitness", "kind", "parent", "donor", "mutation"]
 
 # Function containers
 def lambda_operator_arity(f, n):
@@ -265,6 +268,14 @@ class GeneticProgramming:
                                                      population_size=population_size,
                                                      tournament_size=self.tournament_size),
                                                     in_axes=[0, 0, 0, 0, 0, 0, None]), donate_argnums=(0))
+
+        # Same random choices as jit_evolve_population, without building the children (lineage recording)
+        self.jit_reproduction_record = jax.jit(jax.vmap(partial(reproduction_record,
+                                                       num_trees=self.num_trees,
+                                                       population_size=population_size,
+                                                       tournament_size=self.tournament_size,
+                                                       mutation_choices=partial(mutation_choices, operator_indices=self.operator_indices)),
+                                                      in_axes=[0, 0, 0, 0, 0, 0, None]))
         
         self.jit_simplify_constants = jax.jit(jax.vmap(jax.vmap(jax.vmap(self.simplify_constants))))
 
@@ -512,7 +523,7 @@ class GeneticProgramming:
         self.variable_array = variable_array
         self.operator_flops = jnp.array(flop_list)
 
-    def fit(self, key: PRNGKey, data: Tuple, verbose: int = 0, save_pareto_front: bool = False, path_to_file: str = None) -> None:
+    def fit(self, key: PRNGKey, data: Tuple, verbose: int = 0, save_pareto_front: bool = False, path_to_file: str = None, record_lineage: bool = False) -> None:
         """
         Fits the genetic programming algorithm to the data.
 
@@ -528,6 +539,11 @@ class GeneticProgramming:
             Whether to save the Pareto front to a file.
         path_to_file : str, optional
             Name of the file to save the Pareto front.
+        record_lineage : bool, optional
+            Whether to record every generation and how each candidate was made, in
+            `self.lineage_record` (see `LINEAGE_RECORD_KEYS`). Used by `kozax.visualisation.lineage_video`.
+            Does not change the evolution. Keeps every generation's population in memory
+            (num_generations x num_populations x population_size candidates).
         """
 
         # Check if path exists when saving is requested
@@ -548,10 +564,16 @@ class GeneticProgramming:
         self._warm_up_jit_functions(dummy_population, data)
 
         population = dummy_population
+        if record_lineage:
+            record = {k: [] for k in LINEAGE_RECORD_KEYS}
 
         for g in range(self.num_generations):
             key, eval_key, sample_key = jr.split(key, 3)
             fitness, population = self.evaluate_population(population, data, eval_key)
+            if record_lineage:
+                # Copies: the population buffer is donated to the evolution step
+                record["populations"].append(np.array(population, copy=True))
+                record["fitness"].append(np.array(fitness, copy=True))
 
             if verbose:
                 if g % verbose == 0:
@@ -559,7 +581,15 @@ class GeneticProgramming:
                     self.print_pareto_front()
 
             if g < (self.num_generations-1):
-                population = self.evolve_population(population, fitness, sample_key)
+                if record_lineage:
+                    population, (kind, parent, donor, mutation) = self.evolve_population(population, fitness, sample_key, return_lineage=True)
+                    for k, v in zip(["kind", "parent", "donor", "mutation"], [kind, parent, donor, mutation]):
+                        record[k].append(np.array(v))
+                else:
+                    population = self.evolve_population(population, fitness, sample_key)
+
+        if record_lineage:
+            self.lineage_record = self._assemble_lineage_record(record)
 
         print("Final pareto front:")
         self.print_pareto_front(save_pareto_front, path_to_file)
@@ -567,6 +597,7 @@ class GeneticProgramming:
     def reset(self) -> None:
         """Resets the state of the genetic programming algorithm."""
         self.current_generation = 0
+        self.lineage_record = None
 
         # The Pareto front keeps track of the best solutions at each complexity level
         if self.n_objectives==1:
@@ -593,7 +624,7 @@ class GeneticProgramming:
 
         return self.jit_simplify_constants(populations)
 
-    def evolve_population(self, populations: Array, fitness: Array, key: PRNGKey) -> Array:
+    def evolve_population(self, populations: Array, fitness: Array, key: PRNGKey, return_lineage: bool = False) -> Array | Tuple[Array, Tuple[Array, Array, Array, Array]]:
         """
         Evolves each population independently.
 
@@ -605,12 +636,24 @@ class GeneticProgramming:
             Fitness of candidates.
         key : PRNGKey
             Random key.
+        return_lineage : bool, optional
+            Whether to also return how each new candidate was made: (kind, parent, donor, mutation),
+            see `reproduction.reproduction_record`, with parent and donor as flat indices
+            (population * population_size + index) into `populations`. Does not change the evolution.
 
         Returns
         -------
         Array
-            Evolved populations.
+            Evolved populations (and the lineage, if requested).
         """
+        origins = None
+        if return_lineage:
+            num_populations, population_size = populations.shape[:2]
+            origins = jnp.arange(num_populations * population_size).reshape(num_populations, population_size)
+            if self.punish_duplicates:  # find_duplicates reorders the candidates
+                indices, _ = jax.vmap(self.duplicate_order)(populations)
+                origins = jnp.take_along_axis(origins, indices, axis=1)
+
         if self.punish_duplicates:
             populations, fitness = jax.vmap(self.find_duplicates)(populations, fitness) #Give duplicate candidates poor fitness
         
@@ -628,10 +671,38 @@ class GeneticProgramming:
                                              self.migration_size, 
                                              self.reproduction_type_probabilities, 
                                              self.reproduction_probabilities,
-                                             jnp.arange(self.population_size))
+                                             jnp.arange(self.population_size),
+                                             self.jit_reproduction_record if return_lineage else None,
+                                             origins)
+        if return_lineage:
+            new_populations, lineage = new_populations
         
         self.current_generation += 1
+        if return_lineage:
+            return self.jit_simplify_constants(new_populations), lineage
         return self.jit_simplify_constants(new_populations)
+
+    def _assemble_lineage_record(self, record: dict) -> dict:
+        """Stacks the per-generation lists of fit(record_lineage=True) into the lineage record."""
+        N = self.population_size
+        populations = np.stack(record["populations"])
+        G, P = populations.shape[:2]
+
+        def to_location(flat):  # flat index -> (population, index); -1 -> (-1, -1)
+            flat = np.asarray(flat)
+            return np.where(flat[..., None] >= 0, np.stack([flat // N, flat % N], axis=-1), -1).astype(np.int32)
+
+        def with_first(first, steps):  # generation 0 is the random initial population
+            return np.concatenate([first] + [np.asarray(x, np.int32)[None] for x in steps])
+
+        return {
+            "populations": populations,
+            "fitness": np.stack(record["fitness"]),
+            "kind": with_first(np.full((1, P, N), 3, np.int32), record["kind"]),
+            "parent": with_first(-np.ones((1, P, N, 2), np.int32), [to_location(p) for p in record["parent"]]),
+            "donor": with_first(-np.ones((1, P, N, 2), np.int32), [to_location(d) for d in record["donor"]]),
+            "mutation": with_first(-np.ones((1, P, N, self.num_trees), np.int32), record["mutation"]),
+        }
     
     def mutate_pair(self, parent1: Array, parent2: Array, keys: Array, reproduction_probability: float) -> Tuple[Array, Array]:
         """
@@ -1006,6 +1077,11 @@ class GeneticProgramming:
 
         return fitness, candidates
 
+    def duplicate_order(self, population: Array) -> Tuple[Array, Array]:
+        """Index of the first copy of each unique candidate (padded to the population size) and the number of copies."""
+        _, indices, counts = jnp.unique(population, return_index=True, return_counts=True, axis=0, size=self.population_size)
+        return indices, counts
+
     def find_duplicates(self, population: Array, fitness: Array) -> Tuple[Array, Array]:
         """
         Punishes duplicate candidates by setting their fitness to the maximum fitness.
@@ -1023,7 +1099,7 @@ class GeneticProgramming:
             Population and fitness with duplicates punished.
         """
 
-        _, indices, counts = jnp.unique(population, return_index=True, return_counts=True, axis=0, size=self.population_size)
+        indices, counts = self.duplicate_order(population)
         population = population[indices]
         fitness = fitness[indices]
         return population, jnp.where(counts[:,None] > 0, fitness, self.max_fitness * jnp.ones_like(fitness))

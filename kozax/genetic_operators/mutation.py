@@ -688,6 +688,33 @@ def get_mutations(tree: Array,
 # Define list with possible mutation functions
 MUTATE_FUNCTIONS = [add_subtree, mutate_leaf, mutate_operator, delete_operator, insert_operator]
 
+def mutation_choices(trees: Array,
+                     keys: Array,
+                     reproduction_probability: float,
+                     operator_indices: Array) -> Tuple[Array, Array]:
+    """Samples which trees of a candidate are mutated, and the mutation function for each tree.
+
+    Parameters
+    ----------
+    trees : Array
+        Trees of one candidate.
+    keys : Array
+        One random key per tree.
+    reproduction_probability : float
+        Probability of a tree to be mutated.
+    operator_indices : Array
+        Indices of the operators.
+
+    Returns
+    -------
+    Tuple[Array, Array]
+        1.0 for each tree that is mutated (at least one), else 0.0; index into
+        MUTATE_FUNCTIONS of the mutation function per tree.
+    """
+    _, mutate_indices, _ = jax.lax.while_loop(lambda carry: jnp.sum(carry[1])==0, sample_indices, (keys[0], jnp.zeros(trees.shape[0]), reproduction_probability))
+    mutate_functions = jax.vmap(get_mutations, in_axes=[0,0,None])(trees, keys, operator_indices)
+    return mutate_indices, mutate_functions
+
 def initialize_mutation_functions(mutate_args: Tuple) -> Callable:
     """Initializes the mutation functions with static arguments.
 
@@ -728,8 +755,7 @@ def initialize_mutation_functions(mutate_args: Tuple) -> Callable:
         Array
             The mutated trees.
         """
-        _, mutate_indices, _ = jax.lax.while_loop(lambda carry: jnp.sum(carry[1])==0, sample_indices, (keys[0], jnp.zeros(trees.shape[0]), reproduction_probability))
-        mutate_functions = jax.vmap(get_mutations, in_axes=[0,0,None])(trees, keys, operator_indices)
+        mutate_indices, mutate_functions = mutation_choices(trees, keys, reproduction_probability, operator_indices)
 
         mutated_trees = jax.vmap(mutate_tree, in_axes=[0,0,0,0,0,None])(trees, keys, mutate_functions, variable_array, constant_sd_array, partial_mutate_functions)
 

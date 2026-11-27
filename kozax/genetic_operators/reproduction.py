@@ -45,6 +45,47 @@ def evolve_trees(parent1: Array,
 
     return child0, child1
 
+def tournament_winner(ranks: Array,
+                      crowding_distances: Array,
+                      key: PRNGKey,
+                      tournament_size: int,
+                      population_indices: Array) -> Array:
+    """Index of the candidate that wins a tournament under NSGA-II selection.
+
+    Parameters
+    ----------
+    ranks : Array
+        Dominance ranks of candidates.
+    crowding_distances : Array
+        Crowding distances of candidates.
+    key : PRNGKey
+        Random key.
+    tournament_size : int
+        Size of the tournament.
+    population_indices : Array
+        Indices of the population.
+
+    Returns
+    -------
+    Array
+        Index of the winner in the population.
+    """
+    tournament_key, winner_key = jr.split(key)
+    indices = jr.choice(tournament_key, population_indices, shape=(tournament_size,), replace=False)
+
+    tournament_ranks = ranks[indices]
+    tournament_distances = crowding_distances[indices]
+    
+    # NSGA-II selection: prefer lower rank, then higher crowding distance
+    # Create selection probabilities based on dominance and crowding
+    min_rank = jnp.min(tournament_ranks)
+    best_rank_mask = (tournament_ranks == min_rank)
+
+    max_distance = jnp.max(tournament_distances * best_rank_mask)
+    best_distance_mask = (tournament_distances * best_rank_mask) == max_distance
+    
+    return jr.choice(winner_key, indices, p=best_distance_mask)
+
 def tournament_selection(population: Array, 
                          ranks: Array,
                          crowding_distances: Array,
@@ -73,23 +114,7 @@ def tournament_selection(population: Array,
     Array
         Candidate that won the tournament.
     """
-    tournament_key, winner_key = jr.split(key)
-    indices = jr.choice(tournament_key, population_indices, shape=(tournament_size,), replace=False)
-
-    tournament_ranks = ranks[indices]
-    tournament_distances = crowding_distances[indices]
-    
-    # NSGA-II selection: prefer lower rank, then higher crowding distance
-    # Create selection probabilities based on dominance and crowding
-    min_rank = jnp.min(tournament_ranks)
-    best_rank_mask = (tournament_ranks == min_rank)
-
-    max_distance = jnp.max(tournament_distances * best_rank_mask)
-    best_distance_mask = (tournament_distances * best_rank_mask) == max_distance
-    
-    winner_index = jr.choice(winner_key, indices, p=best_distance_mask)
-
-    return population[winner_index]
+    return population[tournament_winner(ranks, crowding_distances, key, tournament_size, population_indices)]
 
 def identify_non_dominated(metrics: Array) -> Array:
     """
@@ -266,6 +291,45 @@ def nsga2(metrics: Array) -> Tuple[Array, Array]:
 
     return ranks, distances
 
+# Number of best candidates copied unchanged into the next generation
+NUM_ELITES = 5
+
+def elite_order(ranks: Array, crowding_distances: Array) -> Array:
+    """Candidates from best to worst: rank ascending, then crowding distance descending."""
+    return jnp.lexsort((-crowding_distances, ranks))
+
+def select_parents(ranks: Array,
+                   crowding_distances: Array,
+                   key: PRNGKey,
+                   reproduction_type_probabilities: Array,
+                   population_indices: Array,
+                   population_size: int,
+                   tournament_size: int) -> Tuple[Array, Array, Array, PRNGKey]:
+    """Samples the parent pairs and the reproduction type of each pair.
+
+    Returns
+    -------
+    Tuple[Array, Array, Array, PRNGKey]
+        Indices of the left and right parents, reproduction type per pair
+        (0 crossover, 1 mutation, 2 new random candidate) and the key for reproduction.
+    """
+    left_key, right_key, repro_key, evo_key = jr.split(key, 4)
+
+    # Sample parents for reproduction
+    left_indices = jax.vmap(tournament_winner, in_axes=[None, None, 0, None, None])(ranks,
+                                                                                    crowding_distances,
+                                                                                    jr.split(left_key, population_size//2),
+                                                                                    tournament_size,
+                                                                                    population_indices)
+    right_indices = jax.vmap(tournament_winner, in_axes=[None, None, 0, None, None])(ranks,
+                                                                                     crowding_distances,
+                                                                                     jr.split(right_key, population_size//2),
+                                                                                     tournament_size,
+                                                                                     population_indices)
+    # Sample which reproduction function to apply to the parents
+    reproduction_type = jr.choice(repro_key, jnp.arange(3), shape=(population_size//2,), p=reproduction_type_probabilities)
+    return left_indices, right_indices, reproduction_type, evo_key
+
 def evolve_population(population: Array, 
                       ranks: Array,
                       crowding_distances: Array,
@@ -310,24 +374,15 @@ def evolve_population(population: Array,
         Evolved population.
     """
     
-    left_key, right_key, repro_key, evo_key = jr.split(key, 4)
-
-    # Sample parents for reproduction
-    left_parents = jax.vmap(tournament_selection, in_axes=[None, None, None, 0, None, None])(population, 
-                                                                                             ranks,
-                                                                                             crowding_distances,
-                                                                                             jr.split(left_key, population_size//2), 
-                                                                                             tournament_size,
-                                                                                             population_indices)
-    
-    right_parents = jax.vmap(tournament_selection, in_axes=[None, None, None, 0, None, None])(population, 
-                                                                                              ranks,
-                                                                                              crowding_distances,
-                                                                                              jr.split(right_key, population_size//2), 
-                                                                                              tournament_size,
-                                                                                              population_indices)
-    # Sample which reproduction function to apply to the parents
-    reproduction_type = jr.choice(repro_key, jnp.arange(3), shape=(population_size//2,), p=reproduction_type_probabilities)
+    left_indices, right_indices, reproduction_type, evo_key = select_parents(ranks,
+                                                                             crowding_distances,
+                                                                             key,
+                                                                             reproduction_type_probabilities,
+                                                                             population_indices,
+                                                                             population_size,
+                                                                             tournament_size)
+    left_parents = population[left_indices]
+    right_parents = population[right_indices]
 
     left_children, right_children = jax.vmap(evolve_trees, in_axes=[0, 0, 0, 0, None, None])(left_parents, 
                                                                                              right_parents, 
@@ -335,10 +390,57 @@ def evolve_population(population: Array,
                                                                                              reproduction_type, 
                                                                                              reproduction_probability, 
                                                                                              reproduction_functions)
-    order = jnp.lexsort((-crowding_distances, ranks))
-    evolved_population = jnp.where((population_indices < 5)[:,None,None,None], population[order], jnp.concatenate([left_children, right_children], axis=0))
+    order = elite_order(ranks, crowding_distances)
+    evolved_population = jnp.where((population_indices < NUM_ELITES)[:,None,None,None], population[order], jnp.concatenate([left_children, right_children], axis=0))
 
     return evolved_population
+
+def reproduction_record(population: Array,
+                        ranks: Array,
+                        crowding_distances: Array,
+                        key: PRNGKey,
+                        reproduction_type_probabilities: Array,
+                        reproduction_probability: float,
+                        population_indices: Array,
+                        population_size: int,
+                        num_trees: int,
+                        tournament_size: int,
+                        mutation_choices: Callable) -> Tuple[Array, Array, Array, Array]:
+    """How evolve_population makes each child, for the same arguments and key.
+
+    Repeats the random choices of evolve_population (same functions, same keys)
+    without building the children. Used for lineage recording; evolution itself
+    does not call it.
+
+    Returns
+    -------
+    Tuple[Array, Array, Array, Array]
+        kind (population_size,): 0 elite copy, 1 crossover, 2 mutation, 3 new random candidate;
+        parent (population_size,): index of the main parent in `population` (-1 for new candidates);
+        donor (population_size,): index of the second parent of a crossover, else -1;
+        mutation (population_size, num_trees): mutation operator applied to each tree, -1 if none.
+    """
+    left_indices, right_indices, reproduction_type, evo_key = select_parents(ranks,
+                                                                             crowding_distances,
+                                                                             key,
+                                                                             reproduction_type_probabilities,
+                                                                             population_indices,
+                                                                             population_size,
+                                                                             tournament_size)
+    keys = jr.split(evo_key, (population_size//2, num_trees, 2))
+    # A mutated pair uses keys[:, :, 0] for the left child and keys[:, :, 1] for the right child
+    left_mask, left_ops = jax.vmap(mutation_choices, in_axes=[0, 0, None])(population[left_indices], keys[:, :, 0], reproduction_probability)
+    right_mask, right_ops = jax.vmap(mutation_choices, in_axes=[0, 0, None])(population[right_indices], keys[:, :, 1], reproduction_probability)
+
+    elite = population_indices < NUM_ELITES
+    reproduction_type = jnp.concatenate([reproduction_type, reproduction_type])
+    kind = jnp.where(elite, 0, reproduction_type + 1)
+    parent = jnp.where(elite, elite_order(ranks, crowding_distances), jnp.concatenate([left_indices, right_indices]))
+    parent = jnp.where(kind == 3, -1, parent)
+    donor = jnp.where(kind == 1, jnp.concatenate([right_indices, left_indices]), -1)
+    mutated = (kind == 2)[:, None] & (jnp.concatenate([left_mask, right_mask]) > 0)
+    mutation = jnp.where(mutated, jnp.concatenate([left_ops, right_ops]), -1)
+    return kind, parent, donor, mutation
 
 def migrate_population(receiver: Array, 
                        sender: Array, 
@@ -378,7 +480,9 @@ def evolve_populations(jit_evolve_population: Callable,
                        migration_size: int, 
                        reproduction_type_probabilities: Array, 
                        reproduction_probabilities: Array,
-                       population_indices: Array) -> Array:
+                       population_indices: Array,
+                       jit_reproduction_record: Callable = None,
+                       origins: Array = None) -> Array | Tuple[Array, Tuple[Array, Array, Array, Array]]:
     """Evolves each population independently.
 
     Parameters
@@ -401,15 +505,24 @@ def evolve_populations(jit_evolve_population: Callable,
         Probability of each reproduction function to be applied.
     reproduction_probabilities : Array
         Probability of a tree to be mutated.
+    jit_reproduction_record : Callable, optional
+        Batched reproduction_record. If given together with `origins`, the lineage of
+        the new populations is returned as well.
+    origins : Array, optional
+        Flat index (population * population_size + index) of each candidate in the
+        generation being evolved, shape (num_populations, population_size).
 
     Returns
     -------
     Array
-        Evolved populations.
+        Evolved populations. With lineage recording, also (kind, parent, donor, mutation)
+        as returned by reproduction_record, with parent and donor as flat indices into
+        the generation being evolved (-1 where there is none).
     """
     num_populations, population_size, _, _, _ = populations.shape
 
     nsga_ranks, crowding_distances = jax.vmap(nsga2, out_axes=(0, 0))(metrics)
+    unmigrated_metrics, unmigrated_ranks, unmigrated_distances = metrics, nsga_ranks, crowding_distances
 
     # Migrate candidates between populations. The populations and fitnesses are rolled for circular migration.
     populations, metrics, nsga_ranks, crowding_distances = jax.lax.cond((num_populations > 1) & (((current_generation+1)%migration_period) == 0), 
@@ -426,6 +539,29 @@ def evolve_populations(jit_evolve_population: Callable,
                                         migration_size,
                                         population_indices)
 
+    record = None
+    if jit_reproduction_record is not None:
+        # Follow the candidates through migration, which reorders and copies them
+        migrated_origins = jax.lax.cond((num_populations > 1) & (((current_generation+1)%migration_period) == 0),
+                                    lambda o, rolled_o: jax.vmap(migrate_population, in_axes=[0, 0, 0, 0, 0, 0, 0, 0, None, None])(
+                                        o, rolled_o, unmigrated_metrics, jnp.roll(unmigrated_metrics, 1, axis=0),
+                                        unmigrated_ranks, jnp.roll(unmigrated_ranks, 1, axis=0),
+                                        unmigrated_distances, jnp.roll(unmigrated_distances, 1, axis=0),
+                                        migration_size, population_indices)[0],
+                                    lambda o, rolled_o: o,
+                                    origins[:, :, None, None, None],
+                                    jnp.roll(origins, 1, axis=0)[:, :, None, None, None])[:, :, 0, 0, 0]
+        # Recorded before evolution: jit_evolve_population donates `populations`
+        kind, parent, donor, mutation = jit_reproduction_record(populations,
+                                                                nsga_ranks,
+                                                                crowding_distances,
+                                                                jr.split(key, num_populations),
+                                                                reproduction_type_probabilities,
+                                                                reproduction_probabilities,
+                                                                population_indices)
+        to_origin = jax.vmap(lambda o, i: jnp.where(i >= 0, o[i], -1))
+        record = (kind, to_origin(migrated_origins, parent), to_origin(migrated_origins, donor), mutation)
+
     new_population = jit_evolve_population(populations, 
                                         nsga_ranks,
                                         crowding_distances,
@@ -433,4 +569,6 @@ def evolve_populations(jit_evolve_population: Callable,
                                         reproduction_type_probabilities, 
                                         reproduction_probabilities, 
                                         population_indices)
+    if record is not None:
+        return new_population, record
     return new_population
